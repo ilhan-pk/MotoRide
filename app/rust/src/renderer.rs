@@ -7,7 +7,7 @@ use glam::{Mat4, Vec3};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 use winit::window::Window;
 
-use crate::game::{build_chunk, bull_model, bulls_around, buildings_around, car_models, fox_model, models, Game, Vertex, BULL_ANIM_FPS, CHUNK, FOX_SCALE};
+use crate::game::{MAX_SPEED, build_chunk, bull_model, bulls_around, buildings_around, car_models, fox_model, models, Game, Vertex, BULL_ANIM_FPS, CHUNK, FOX_SCALE};
 use crate::hud;
 
 const MAX_BALLOON_VERTS: usize = 6_000;
@@ -28,6 +28,20 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct SkyUniforms {
     inv_vp: [[f32; 4]; 4],
+}
+
+/// Sun shadow map: 2048^2 depth around the player, refreshed every second frame.
+const SHADOW_SIZE: u32 = 2048;
+const SHADOW_R: f32 = 72.0;
+/// Direction towards the sun (matches the sky image and the baked terrain lighting).
+const SUN_DIR: [f32; 3] = [0.45, 0.80, 0.40];
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ShadowUniforms {
+    light_vp: [[f32; 4]; 4],
+    cam: [f32; 4],
+    sun: [f32; 4],
 }
 
 #[repr(C)]
@@ -80,6 +94,18 @@ pub struct Renderer {
     hud_cache: Vec<Vertex>,
     hud_key: (u32, u32, bool),
     bgl: wgpu::BindGroupLayout,
+    shadow_view: wgpu::TextureView,
+    shadow_pipeline: wgpu::RenderPipeline,
+    shadow_ub: wgpu::Buffer,
+    shadow_bg0: wgpu::BindGroup,
+    shadow_u: wgpu::Buffer,
+    shadow_bg: wgpu::BindGroup,
+    light_vp: Mat4,
+    shadow_on: bool,
+    sh_low: f32,
+    sh_off_t: f32,
+    sh_strikes: u32,
+    frame: u32,
     /// Shared building models (vertex buffer, vertex count) and per-instance uniform pool.
     bmodels: Vec<(wgpu::Buffer, u32)>,
     bpool: Vec<(wgpu::Buffer, wgpu::BindGroup)>,
@@ -187,6 +213,44 @@ impl Renderer {
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: &[&bgl],
+            push_constant_ranges: &[],
+        });
+
+        // ---- sun shadow map: bindings 3..5 of group 1 (the sky pipeline uses 0..2 of its own group 1) ----
+        let shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shadow_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+            ],
+        });
+        let main_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("main_layout"),
+            bind_group_layouts: &[&bgl, &shadow_bgl],
             push_constant_ranges: &[],
         });
 
@@ -312,7 +376,7 @@ impl Renderer {
 
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("main"),
-            layout: Some(&layout),
+            layout: Some(&main_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_main"),
@@ -367,6 +431,74 @@ impl Renderer {
         });
 
         let depth_view = make_depth(&device, w, h);
+
+        // shadow map texture, comparison sampler, uniforms and the depth-only pipeline
+        let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shadow"),
+            size: wgpu::Extent3d { width: SHADOW_SIZE, height: SHADOW_SIZE, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let shadow_view = shadow_tex.create_view(&Default::default());
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("shadow_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let shadow_u = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shadow_u"),
+            size: std::mem::size_of::<ShadowUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let shadow_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shadow_bg"),
+            layout: &shadow_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 3, resource: shadow_u.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&shadow_view) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&shadow_sampler) },
+            ],
+        });
+        let shadow_ub = make_ub("shadow_ub");
+        let shadow_bg0 = make_bg(&shadow_ub);
+        let shadow_vlayout = wgpu::VertexBufferLayout {
+            array_stride: vsize,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &attrs,
+        };
+        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shadow"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_shadow"),
+                compilation_options: Default::default(),
+                buffers: &[shadow_vlayout],
+            },
+            fragment: None,
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: Default::default(),
+                bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 },
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
 
         let fox_vb = device.create_buffer_init(&BufferInitDescriptor {
             label: Some("fox"),
@@ -456,6 +588,18 @@ impl Renderer {
             hud_cache: Vec::new(),
             hud_key: (u32::MAX, 0, false),
             bgl,
+            shadow_view,
+            shadow_pipeline,
+            shadow_ub,
+            shadow_bg0,
+            shadow_u,
+            shadow_bg,
+            light_vp: Mat4::IDENTITY,
+            shadow_on: true,
+            sh_low: 0.0,
+            sh_off_t: 0.0,
+            sh_strikes: 0,
+            frame: 0,
             bmodels,
             bpool: Vec::new(),
             cmodels,
@@ -514,6 +658,26 @@ impl Renderer {
         self.adapt_t = Instant::now();
         if dt > 0.5 || fps == 0 {
             return; // ignore hitches / start-up
+        }
+        // shadows are the most expensive extra: drop them if the phone cannot keep up (and only retry rarely)
+        if self.shadow_on {
+            if fps < 40 {
+                self.sh_low += dt;
+            } else {
+                self.sh_low = 0.0;
+            }
+            if self.sh_low > 3.0 {
+                self.shadow_on = false;
+                self.sh_low = 0.0;
+                self.sh_off_t = 0.0;
+                self.sh_strikes += 1;
+            }
+        } else if self.sh_strikes < 2 {
+            self.sh_off_t += dt;
+            if self.sh_off_t > 40.0 && fps >= 58 {
+                self.shadow_on = true;
+                self.sh_low = 0.0;
+            }
         }
         if fps < 52 {
             self.low_s += dt;
@@ -598,7 +762,11 @@ impl Renderer {
 
     pub fn render(&mut self, g: &Game, fps: u32) {
         let aspect = self.config.width as f32 / self.config.height as f32;
-        let proj = Mat4::perspective_rh(70f32.to_radians(), aspect, 0.3, 2000.0);
+        // the field of view widens a little with speed: a strong sense of speed, the cockpit keeps the base view
+        let sp_k = (g.speed / MAX_SPEED).clamp(0.0, 1.0);
+        let fov_v = 70.0 + 9.0 * sp_k * sp_k;
+        let proj_base = Mat4::perspective_rh(70f32.to_radians(), aspect, 0.3, 2000.0);
+        let proj = Mat4::perspective_rh(fov_v.to_radians(), aspect, 0.3, 2000.0);
         let view = Mat4::from_rotation_z(g.roll) * Mat4::look_to_rh(g.eye(), g.look_dir(), Vec3::Y);
 
         self.queue.write_buffer(
@@ -613,7 +781,7 @@ impl Renderer {
         self.queue.write_buffer(
             &self.cockpit_ub,
             0,
-            bytemuck::bytes_of(&Uniforms { vp: proj.to_cols_array_2d(), fog: FOG, params: [0.0; 4] }),
+            bytemuck::bytes_of(&Uniforms { vp: proj_base.to_cols_array_2d(), fog: FOG, params: [0.0; 4] }),
         );
         self.queue.write_buffer(
             &self.hud_ub,
@@ -621,7 +789,44 @@ impl Renderer {
             bytemuck::bytes_of(&Uniforms {
                 vp: Mat4::IDENTITY.to_cols_array_2d(),
                 fog: FOG,
-                params: [0.0; 4],
+                params: [0.0, 0.0, 0.0, 1.0], // w = 1: UI, no colour grading
+            }),
+        );
+
+        // ---- sun shadow map: a box around (and ahead of) the player, snapped to whole texels (no shimmer) ----
+        self.frame = self.frame.wrapping_add(1);
+        let eye_s = g.eye();
+        let f_s = g.forward();
+        let sun = Vec3::from(SUN_DIR).normalize();
+        let do_shadow = self.shadow_on && self.frame % 2 == 0;
+        let mut shadow_centre = Vec3::ZERO;
+        if do_shadow {
+            let mut centre = Vec3::new(eye_s.x + f_s.x * 40.0, eye_s.y - 1.2, eye_s.z + f_s.z * 40.0);
+            let lf = Vec3::new(-sun.x, -sun.y, -sun.z);
+            let ls = lf.cross(Vec3::Y).normalize();
+            let lu = ls.cross(lf);
+            let texel = 2.0 * SHADOW_R / SHADOW_SIZE as f32;
+            let cs = centre.dot(ls);
+            let cu = centre.dot(lu);
+            centre = centre + ls * ((cs / texel).round() * texel - cs) + lu * ((cu / texel).round() * texel - cu);
+            let lview = Mat4::look_to_rh(centre + sun * 300.0, lf, Vec3::Y);
+            let lproj = Mat4::orthographic_rh(-SHADOW_R, SHADOW_R, -SHADOW_R, SHADOW_R, 0.0, 600.0);
+            self.light_vp = lproj * lview;
+            shadow_centre = centre;
+            self.queue.write_buffer(
+                &self.shadow_ub,
+                0,
+                bytemuck::bytes_of(&Uniforms { vp: self.light_vp.to_cols_array_2d(), fog: FOG, params: [0.0; 4] }),
+            );
+        }
+        // read by the main pass every frame (the matrix stays that of the last shadow render)
+        self.queue.write_buffer(
+            &self.shadow_u,
+            0,
+            bytemuck::bytes_of(&ShadowUniforms {
+                light_vp: self.light_vp.to_cols_array_2d(),
+                cam: [eye_s.x, eye_s.y, eye_s.z, 0.0],
+                sun: [sun.x, sun.y, sun.z, if self.shadow_on && self.frame > 2 { 1.0 } else { 0.0 }],
             }),
         );
 
@@ -656,6 +861,7 @@ impl Renderer {
 
         self.part.clear();
         g.build_balloons(&mut self.part);
+        g.build_shadows(&mut self.part);
         g.build_ai(&mut self.part);
         self.part.truncate(MAX_BALLOON_VERTS - MAX_BALLOON_VERTS % 3);
         let n_balloon = self.part.len() as u32;
@@ -688,7 +894,7 @@ impl Renderer {
         // ---- cull chunks that are behind or far to the side ----
         let eye = g.eye();
         let f = g.forward();
-        let tan_h = 35f32.to_radians().tan() * aspect;
+        let tan_h = (fov_v * 0.5).to_radians().tan() * aspect;
         self.queue.write_buffer(
             &self.sky_ub,
             0,
@@ -734,7 +940,7 @@ impl Renderer {
                 bytemuck::bytes_of(&Uniforms {
                     vp: (proj * view * model).to_cols_array_2d(),
                     fog: FOG,
-                    params: [1.0 / 240.0, hidden, 0.0, 0.0],
+                    params: [1.0 / 240.0, hidden, 0.0, 2.0], // w = 2: separately transformed object
                 }),
             );
             bdraw.push((b.model, i));
@@ -780,7 +986,7 @@ impl Renderer {
                 bytemuck::bytes_of(&Uniforms {
                     vp: (proj * view * model).to_cols_array_2d(),
                     fog: FOG,
-                    params: [1.0 / 240.0, hidden, 0.0, 0.0],
+                    params: [1.0 / 240.0, hidden, 0.0, 2.0], // w = 2: separately transformed object
                 }),
             );
             cdraw.push((c.model, i));
@@ -806,7 +1012,7 @@ impl Renderer {
                     bytemuck::bytes_of(&Uniforms {
                         vp: (proj * view * model).to_cols_array_2d(),
                         fog: FOG,
-                        params: [1.0 / 240.0, hidden, 0.0, 0.0],
+                        params: [1.0 / 240.0, hidden, 0.0, 2.0], // w = 2: separately transformed object
                     }),
                 );
                 let a = (fx.frame * m.per_frame) as u32;
@@ -859,7 +1065,7 @@ impl Renderer {
                     bytemuck::bytes_of(&Uniforms {
                         vp: (proj * view * model).to_cols_array_2d(),
                         fog: FOG,
-                        params: [1.0 / 240.0, hidden, 0.0, 0.0],
+                        params: [1.0 / 240.0, hidden, 0.0, 2.0], // w = 2: separately transformed object
                     }),
                 );
                 let fr = ((g.time * BULL_ANIM_FPS + b.phase * bm.frames as f32) as usize) % bm.frames;
@@ -890,6 +1096,33 @@ impl Renderer {
         };
         let view_tex = frame.texture.create_view(&Default::default());
         let mut enc = self.device.create_command_encoder(&Default::default());
+        if do_shadow {
+            let mut sp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("shadow"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_view,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            sp.set_pipeline(&self.shadow_pipeline);
+            sp.set_bind_group(0, &self.shadow_bg0, &[]);
+            for (k, c) in self.chunks.iter() {
+                if c.anim.is_some() {
+                    continue; // still rising out of the fog
+                }
+                let dx = (k.0 as f32 + 0.5) * CHUNK - shadow_centre.x;
+                let dz = (k.1 as f32 + 0.5) * CHUNK - shadow_centre.z;
+                if dx * dx + dz * dz > 150.0 * 150.0 {
+                    continue;
+                }
+                sp.set_vertex_buffer(0, c.vb.slice(..));
+                sp.draw(0..c.count, 0..1);
+            }
+        }
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
@@ -919,6 +1152,7 @@ impl Renderer {
             pass.draw(0..3, 0..1);
 
             pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(1, &self.shadow_bg, &[]);
             pass.set_bind_group(0, &self.world_bg, &[]);
             for c in visible.iter() {
                 match &c.anim {

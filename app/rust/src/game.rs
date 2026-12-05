@@ -231,15 +231,18 @@ fn mud_amount(x: f32, z: f32) -> f32 {
 fn terrain_color(x: f32, z: f32, slope: f32) -> [f32; 3] {
     let patch = vnoise(x / 45.0 + 3.0, z / 45.0 - 8.0);
     let t = ((patch - 0.35) / 0.3).clamp(0.0, 1.0);
-    let mut c = mix([0.50, 0.78, 0.26], [0.62, 0.87, 0.34], t);
+    let mut c = mix([0.33, 0.55, 0.18], [0.43, 0.64, 0.24], t);
     let fine = vnoise(x / 9.0, z / 9.0);
-    c = mix(c, [0.56, 0.82, 0.30], fine * 0.25);
+    c = mix(c, [0.38, 0.59, 0.21], fine * 0.25);
+    // sun-dried straw coloured patches
+    let dry = ((vnoise(x / 130.0 - 5.0, z / 130.0 + 11.0) - 0.55) / 0.2).clamp(0.0, 1.0);
+    c = mix(c, [0.62, 0.58, 0.31], dry * 0.55);
     let mud = mud_amount(x, z);
     c = mix(c, [0.45, 0.32, 0.20], mud * 0.92);
     let ct = canyon_tint(x, z);
-    c = mix(c, [0.80, 0.70, 0.64], ct * 0.92);
+    c = mix(c, [0.88, 0.70, 0.48], ct * 0.92);
     let rock = ((slope - 0.45) / 0.3).clamp(0.0, 1.0);
-    mix(c, if ct > 0.3 { [0.62, 0.55, 0.52] } else { [0.50, 0.50, 0.44] }, rock * 0.55)
+    mix(c, if ct > 0.3 { [0.68, 0.43, 0.28] } else { [0.50, 0.50, 0.44] }, rock * 0.55)
 }
 
 fn sand_w(z: f32, side: i32) -> f32 {
@@ -461,6 +464,17 @@ fn rocks_compute(iz: i32) -> Vec<Rock> {
             }
         }
     }
+    // pillars of the rock arch
+    if let Some(zn) = zone_cell((z0 / ZONE_CELL).floor() as i32) {
+        if let Some(za) = arch_z(&zn) {
+            if za >= z0 && za < z0 + ROCK_CELL {
+                let ((cx, cz), (lx, lz), _) = arch_frame(&zn, za);
+                for (k, sg) in [-1.0f32, 1.0].iter().enumerate() {
+                    v.push(Rock { x: cx + lx * ARCH_A * sg, z: cz + lz * ARCH_A * sg, r: 4.7, h: 11.0, seed: 0x9e37_79b9u32.wrapping_add(k as u32 * 77) });
+                }
+            }
+        }
+    }
     v
 }
 
@@ -479,7 +493,7 @@ fn rock_cell(iz: i32) -> Vec<Rock> {
     })
 }
 
-/// Faceted low-poly boulder / pillar (pale rock, flat shaded like the reference picture).
+/// Sandstone formation: stacked, flat-topped tiers with ledges (mesa / hoodoo look), flat shaded.
 fn push_rock(out: &mut Vec<Vertex>, rk: &Rock) {
     let gy = terrain_h(rk.x, rk.z);
     let mut s = rk.seed ^ 0x5bd1_e995;
@@ -487,56 +501,291 @@ fn push_rock(out: &mut Vec<Vertex>, rk: &Rock) {
         s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         ((s >> 8) & 0xffff) as f32 / 65535.0
     };
-    const N: usize = 6;
-    let tone = 0.88 + 0.12 * rnd();
+    const N: usize = 7;
     let warm = rnd();
-    let base = [(0.84 + 0.05 * warm) * tone, (0.77 - 0.02 * warm) * tone, (0.74 - 0.05 * warm) * tone];
-    // rings: (height, radius factor, sideways shift factor)
-    let rings: [(f32, f32, f32); 3] = [(-2.5, 1.05, 0.0), (0.34 * rk.h, 0.95 + 0.25 * rnd(), 0.08), (0.70 * rk.h, 0.58 + 0.12 * rnd(), 0.20)];
+    // terracotta -> tan sandstone
+    let base = [0.80 + 0.07 * warm, 0.45 + 0.23 * warm, 0.27 + 0.21 * warm];
+    let tiers = if rk.h > 7.5 { 3 } else { 2 };
+    let bounds: [f32; 4] = if tiers == 3 { [-2.5, 0.46 * rk.h, 0.76 * rk.h, rk.h] } else { [-2.5, 0.60 * rk.h, rk.h, rk.h] };
+    let rad_f: [f32; 3] = [1.0, 0.80, 0.58];
     let lean = (rnd() * 6.283, rnd());
-    let mut pts: Vec<[Vec3; N]> = Vec::new();
-    for (k, &(yy, rf, sh)) in rings.iter().enumerate() {
-        let mut ring = [Vec3::ZERO; N];
-        let ox = lean.0.cos() * sh * rk.r * lean.1;
-        let oz = lean.0.sin() * sh * rk.r * lean.1;
-        for i in 0..N {
-            let a = (i as f32 + 0.35 * (rnd() - 0.5)) * 6.283 / N as f32;
-            let rr = rk.r * rf * (0.82 + 0.36 * rnd());
-            let y = if k == 0 { gy + yy } else { gy + yy + 0.8 * (rnd() - 0.5) };
-            ring[i] = Vec3::new(rk.x + ox + a.cos() * rr, y, rk.z + oz + a.sin() * rr);
-        }
-        pts.push(ring);
-    }
-    let apex = Vec3::new(rk.x + lean.0.cos() * 0.3 * rk.r * lean.1 + (rnd() - 0.5) * 0.3 * rk.r, gy + rk.h, rk.z + lean.0.sin() * 0.3 * rk.r * lean.1 + (rnd() - 0.5) * 0.3 * rk.r);
-    let centre = Vec3::new(rk.x, gy + rk.h * 0.4, rk.z);
     let sun = Vec3::new(0.45, 0.80, 0.40).normalize();
-    let mut tri = |a: Vec3, b: Vec3, c: Vec3| {
-        let mut n = (b - a).cross(c - a);
-        if n.length() < 1e-6 {
-            return;
+    for t in 0..tiers {
+        let y0 = gy + bounds[t];
+        let y1 = gy + bounds[t + 1];
+        let sh = 0.16 * t as f32 * lean.1;
+        let ox = rk.x + lean.0.cos() * sh * rk.r;
+        let oz = rk.z + lean.0.sin() * sh * rk.r;
+        let tier_tone = (0.90 + 0.18 * rnd()) * if t % 2 == 1 { 1.07 } else { 1.0 };
+        let col0 = [(base[0] * tier_tone).min(1.0), (base[1] * tier_tone).min(1.0), (base[2] * tier_tone).min(1.0)];
+        let mut bot = [Vec3::ZERO; N];
+        let mut top = [Vec3::ZERO; N];
+        for i in 0..N {
+            let a = (i as f32 + 0.4 * (rnd() - 0.5)) * 6.283 / N as f32;
+            let rb = rk.r * rad_f[t] * (0.80 + 0.40 * rnd());
+            let rt = rb * (0.90 + 0.06 * rnd());
+            bot[i] = Vec3::new(ox + a.cos() * rb, y0 + if t == 0 { 0.0 } else { 0.25 * (rnd() - 0.5) }, oz + a.sin() * rb);
+            top[i] = Vec3::new(ox + a.cos() * rt, y1 + 0.35 * (rnd() - 0.5), oz + a.sin() * rt);
         }
-        n = n.normalize();
-        if n.dot((a + b + c) / 3.0 - centre) < 0.0 {
-            n = Vec3::new(-n.x, -n.y, -n.z);
+        let mut cap = Vec3::ZERO;
+        for p in top.iter() {
+            cap = cap + *p;
         }
-        let shade = (0.46 + 0.62 * n.dot(sun).max(0.0) + 0.14 * n.y).clamp(0.40, 1.10);
-        let var = 0.94 + 0.10 * ((a.x * 7.3 + a.z * 3.1).sin() * 0.5 + 0.5);
-        let col = [(base[0] * shade * var).min(1.0), (base[1] * shade * var).min(1.0), (base[2] * shade * var).min(1.0)];
-        for p in [a, b, c] {
-            out.push(Vertex { pos: p.to_array(), color: col, kind: 1.0 });
-        }
-    };
-    for k in 0..2 {
+        cap = cap / N as f32;
+        cap.y += 0.2;
+        let centre = Vec3::new(ox, 0.5 * (y0 + y1), oz);
+        let mut tri = |a: Vec3, b: Vec3, c: Vec3, k: f32| {
+            let mut n = (b - a).cross(c - a);
+            if n.length() < 1e-6 {
+                return;
+            }
+            n = n.normalize();
+            if n.dot((a + b + c) / 3.0 - centre) < 0.0 {
+                n = Vec3::new(-n.x, -n.y, -n.z);
+            }
+            let shade = (0.44 + 0.66 * n.dot(sun).max(0.0) + 0.14 * n.y).clamp(0.40, 1.14);
+            let var = 0.93 + 0.12 * ((a.x * 7.3 + a.z * 3.1).sin() * 0.5 + 0.5);
+            let c0 = [col0[0] * k, col0[1] * k, col0[2] * k];
+            let col = [(c0[0] * shade * var).min(1.0), (c0[1] * shade * var).min(1.0), (c0[2] * shade * var).min(1.0)];
+            for p in [a, b, c] {
+                out.push(Vertex { pos: p.to_array(), color: col, kind: 4.0 });
+            }
+        };
         for i in 0..N {
             let j = (i + 1) % N;
-            let (a, b, c, d) = (pts[k][i], pts[k][j], pts[k + 1][j], pts[k + 1][i]);
-            tri(a, b, c);
-            tri(a, c, d);
+            tri(bot[i], bot[j], top[j], 1.0);
+            tri(bot[i], top[j], top[i], 1.0);
+            tri(top[i], top[j], cap, 1.06); // flat sunlit top
         }
     }
-    for i in 0..N {
-        let j = (i + 1) % N;
-        tri(pts[2][i], pts[2][j], apex);
+}
+
+// ---- natural rock arch over the trail (like the reference canyon) ----
+
+const ARCH_A: f32 = 9.6; // half span (m)
+
+/// z of the arch of a detour (a clear stretch of trail, away from the chasms)
+fn arch_z(zn: &Zone) -> Option<f32> {
+    let len = zn.b - zn.a;
+    for k in 0..14 {
+        let z = zn.a + 0.32 * len + 22.0 * k as f32;
+        if z > zn.b - 0.18 * len {
+            break;
+        }
+        let clear = (-2..=2).all(|d| pit_amt(z + 12.0 * d as f32, zn) < 0.001);
+        if clear && zone_gate(z, zn, 230.0) > 0.98 {
+            return Some(z);
+        }
+    }
+    None
+}
+
+fn arch_frame(zn: &Zone, z: f32) -> ((f32, f32), (f32, f32), f32) {
+    // centre (x, z), lateral unit vector (x, z), height of the trail
+    let tdx = trail_dx(z, zn);
+    let sd = (1.0 + tdx * tdx).sqrt();
+    ((trail_x(z, zn), z), (1.0 / sd, -tdx / sd), trail_h(z, zn))
+}
+
+fn build_arch(x0: f32, z0: f32, out: &mut Vec<Vertex>) {
+    let c0 = ((z0 - 20.0) / ZONE_CELL).floor() as i32;
+    let c1 = ((z0 + CHUNK + 20.0) / ZONE_CELL).floor() as i32;
+    for ci in c0..=c1 {
+        let Some(zn) = zone_cell(ci) else { continue };
+        let Some(za) = arch_z(&zn) else { continue };
+        let ((cx, cz), (lx, lz), gy) = arch_frame(&zn, za);
+        if !in_chunk(cx, cz, x0, z0) {
+            continue;
+        }
+        let (ax, az) = (-lz, lx); // along the trail (perpendicular to the lateral axis)
+        let yc = gy + 8.5;
+        let a_h = ARCH_A;
+        let b_v = 6.4;
+        const M: usize = 12;
+        let sun = Vec3::new(0.45, 0.80, 0.40).normalize();
+        let centre = Vec3::new(cx, yc + 2.0, cz);
+        let pt = |lat: f32, y: f32, along: f32| Vec3::new(cx + lx * lat + ax * along, y, cz + lz * lat + az * along);
+        let mut st: Vec<[Vec3; 4]> = Vec::new(); // inner/outer x front/back per station
+        for i in 0..=M {
+            let th = std::f32::consts::PI * (1.0 - i as f32 / M as f32);
+            let (s, c) = th.sin_cos();
+            let wob = 1.0 + 0.10 * ((i as f32 * 1.9 + zn.a).sin());
+            let thick = 1.55 * wob;
+            let depth = 2.6 + 0.5 * (i as f32 * 2.3).cos();
+            let (ai, bi) = (a_h - thick, b_v - thick);
+            let (ao, bo) = (a_h + thick, b_v + thick * 0.9);
+            st.push([
+                pt(ai * c, yc + bi * s, -depth),
+                pt(ai * c, yc + bi * s, depth),
+                pt(ao * c, yc + bo * s, -depth),
+                pt(ao * c, yc + bo * s, depth),
+            ]);
+        }
+        let mut tri = |a: Vec3, b: Vec3, c: Vec3, k: f32| {
+            let mut n = (b - a).cross(c - a);
+            if n.length() < 1e-6 {
+                return;
+            }
+            n = n.normalize();
+            if n.dot((a + b + c) / 3.0 - centre) < 0.0 {
+                n = Vec3::new(-n.x, -n.y, -n.z);
+            }
+            let shade = (0.44 + 0.66 * n.dot(sun).max(0.0) + 0.14 * n.y).clamp(0.40, 1.14);
+            let col = [(0.84 * k * shade).min(1.0), (0.52 * k * shade).min(1.0), (0.32 * k * shade).min(1.0)];
+            for p in [a, b, c] {
+                out.push(Vertex { pos: p.to_array(), color: col, kind: 4.0 });
+            }
+        };
+        for i in 0..M {
+            let (p, q) = (&st[i], &st[i + 1]);
+            let k = 0.92 + 0.12 * ((i % 3) as f32 / 2.0);
+            // inner (underside), outer (top), front, back
+            tri(p[0], p[1], q[1], k);
+            tri(p[0], q[1], q[0], k);
+            tri(p[2], p[3], q[3], k * 1.05);
+            tri(p[2], q[3], q[2], k * 1.05);
+            tri(p[0], p[2], q[2], k);
+            tri(p[0], q[2], q[0], k);
+            tri(p[1], p[3], q[3], k);
+            tri(p[1], q[3], q[1], k);
+        }
+    }
+}
+
+// ---- desert plants and dead wood in the canyon ----
+
+fn ident_xf() -> BikeXf {
+    BikeXf { x: 0.0, y: 0.0, z: 0.0, s: 0.0, c: 1.0, sr: 0.0, cr: 1.0, sp: 0.0, cp: 1.0 }
+}
+
+fn push_cactus(out: &mut Vec<Vertex>, x: f32, y: f32, z: f32, s: f32, seed: u32) {
+    let xf = ident_xf();
+    let green = [0.28 + 0.06 * ((seed & 7) as f32 / 7.0), 0.46, 0.24];
+    let dark = [green[0] * 0.8, green[1] * 0.8, green[2] * 0.8];
+    let h = (3.4 + 2.2 * ((seed >> 3) & 7) as f32 / 7.0) * s;
+    ai_bar(out, &xf, [x, y - 0.3, z], [x, y + h, z], 0.30 * s, 0.30 * s, green);
+    ai_box(out, &xf, [x, y + h + 0.1 * s, z], [0.20 * s, 0.12 * s, 0.20 * s], dark);
+    let arms = 1 + ((seed >> 6) & 1);
+    for k in 0..arms {
+        let ang = ((seed >> (8 + 4 * k)) & 15) as f32 / 16.0 * 6.283;
+        let (ca, sa) = (ang.cos(), ang.sin());
+        let ya = y + h * (0.38 + 0.18 * k as f32);
+        let reach = 1.15 * s;
+        let ex = x + ca * reach;
+        let ez = z + sa * reach;
+        ai_bar(out, &xf, [x, ya, z], [ex, ya, ez], 0.20 * s, 0.20 * s, green);
+        ai_bar(out, &xf, [ex, ya - 0.1, ez], [ex, ya + (1.2 + 0.6 * k as f32) * s, ez], 0.20 * s, 0.20 * s, green);
+    }
+}
+
+fn push_barrel(out: &mut Vec<Vertex>, x: f32, y: f32, z: f32, s: f32) {
+    let xf = ident_xf();
+    ai_bar(out, &xf, [x, y - 0.1, z], [x, y + 0.75 * s, z], 0.42 * s, 0.42 * s, [0.34, 0.50, 0.26]);
+    ai_box(out, &xf, [x, y + 0.8 * s, z], [0.15 * s, 0.07 * s, 0.15 * s], [0.92, 0.55, 0.62]);
+}
+
+fn push_agave(out: &mut Vec<Vertex>, x: f32, y: f32, z: f32, s: f32, seed: u32) {
+    let xf = ident_xf();
+    let col = if seed & 1 == 0 { [0.50, 0.55, 0.30] } else { [0.62, 0.55, 0.30] };
+    for k in 0..6 {
+        let a = (k as f32 + ((seed >> (k + 2)) & 3) as f32 * 0.2) * 1.047;
+        let (ca, sa) = (a.cos(), a.sin());
+        let len = (0.9 + 0.4 * (((seed >> (k + 5)) & 3) as f32 / 3.0)) * s;
+        ai_bar(out, &xf, [x, y, z], [x + ca * 0.55 * len, y + 0.75 * len, z + sa * 0.55 * len], 0.07 * s, 0.05 * s, col);
+    }
+}
+
+fn push_dead_tree(out: &mut Vec<Vertex>, x: f32, y: f32, z: f32, s: f32, seed: u32) {
+    let xf = ident_xf();
+    let wood = [0.66, 0.58, 0.47];
+    let h = (2.6 + 1.2 * ((seed & 7) as f32 / 7.0)) * s;
+    ai_bar(out, &xf, [x, y - 0.3, z], [x + 0.2 * s, y + h, z - 0.1 * s], 0.20 * s, 0.18 * s, wood);
+    for k in 0..4 {
+        let a = ((seed >> (3 + 3 * k)) & 7) as f32 / 8.0 * 6.283 + k as f32 * 1.7;
+        let (ca, sa) = (a.cos(), a.sin());
+        let yb = y + h * (0.45 + 0.14 * k as f32);
+        let l = (1.3 + 0.5 * (k % 2) as f32) * s;
+        let (ex, ey, ez) = (x + ca * l, yb + 1.1 * s, z + sa * l);
+        ai_bar(out, &xf, [x + 0.1 * s, yb, z], [ex, ey, ez], 0.08 * s, 0.07 * s, wood);
+        ai_bar(out, &xf, [ex, ey, ez], [ex + ca * 0.5 * s, ey + 0.7 * s, ez + sa * 0.5 * s], 0.05 * s, 0.045 * s, wood);
+    }
+}
+
+fn build_canyon_props(x0: f32, z0: f32, out: &mut Vec<Vertex>) {
+    // quick reject: nothing here if no detour overlaps this chunk
+    let c0 = ((z0 - 30.0) / ZONE_CELL).floor() as i32;
+    let c1 = ((z0 + CHUNK + 30.0) / ZONE_CELL).floor() as i32;
+    let mut any = false;
+    for ci in c0..=c1 {
+        if let Some(zn) = zone_cell(ci) {
+            if zn.b > z0 - 30.0 && zn.a < z0 + CHUNK + 30.0 {
+                any = true;
+            }
+        }
+    }
+    if !any {
+        return;
+    }
+    const CELL: f32 = 6.5;
+    let ix0 = (x0 / CELL).floor() as i32;
+    let ix1 = ((x0 + CHUNK) / CELL).ceil() as i32;
+    let iz0 = (z0 / CELL).floor() as i32;
+    let iz1 = ((z0 + CHUNK) / CELL).ceil() as i32;
+    for ix in ix0..ix1 {
+        for iz in iz0..iz1 {
+            let h = hash(ix * 29 + 7, iz * 23 + 3);
+            let px = (ix as f32 + 0.1 + 0.8 * ((h >> 8) & 0xff) as f32 / 255.0) * CELL;
+            let pz = (iz as f32 + 0.1 + 0.8 * ((h >> 16) & 0xff) as f32 / 255.0) * CELL;
+            if !in_chunk(px, pz, x0, z0) {
+                continue;
+            }
+            let ct = canyon_tint(px, pz);
+            if ct < 0.25 {
+                continue;
+            }
+            let Some(zn) = zone_at(pz) else { continue };
+            if trail_lat(px, pz, &zn).abs() < TRAIL_HALF + 1.4 || road_off(px, pz) < 13.0 {
+                continue;
+            }
+            if pit_amt(pz, &zn) > 0.001 && trail_lat(px, pz, &zn).abs() < 28.0 {
+                continue;
+            }
+            let r = (h & 0xff) as f32 / 255.0;
+            let kind = if r < 0.11 {
+                0
+            } else if r < 0.22 {
+                1
+            } else if r < 0.50 {
+                2
+            } else if r < 0.54 {
+                3
+            } else {
+                continue;
+            };
+            // keep clear of the rock formations
+            let ri = (pz / ROCK_CELL).floor() as i32;
+            let mut blocked = false;
+            for iz2 in ri - 1..=ri + 1 {
+                for rk in rock_cell(iz2) {
+                    let (dx, dz) = (px - rk.x, pz - rk.z);
+                    let rr = rk.r + 1.0;
+                    if dx * dx + dz * dz < rr * rr {
+                        blocked = true;
+                    }
+                }
+            }
+            if blocked {
+                continue;
+            }
+            let gy = terrain_h(px, pz);
+            let s = 0.85 + 0.5 * ((h >> 24) & 0xff) as f32 / 255.0;
+            match kind {
+                0 => push_cactus(out, px, gy, pz, s, h >> 4),
+                1 => push_barrel(out, px, gy, pz, s),
+                2 => push_agave(out, px, gy, pz, s, h >> 4),
+                _ => push_dead_tree(out, px, gy, pz, s, h >> 4),
+            }
+        }
     }
 }
 
@@ -590,7 +839,7 @@ fn build_trail(x0: f32, z0: f32, out: &mut Vec<Vertex>) {
             let pit = pit_amt(zm, &zn);
             if pit < 0.06 {
                 // packed dirt with two darker wheel ruts
-                quad(out, [tp(za, -wa, 0.21), tp(za, wa, 0.21), tp(zb, wb, 0.21), tp(zb, -wb, 0.21)], scale([0.66, 0.50, 0.36], tint));
+                quad_k(out, [tp(za, -wa, 0.21), tp(za, wa, 0.21), tp(zb, wb, 0.21), tp(zb, -wb, 0.21)], scale([0.66, 0.50, 0.36], tint), 2.0);
                 for &sd in &[-1.0f32, 1.0] {
                     let (o0, o1) = (sd * 0.7, sd * 1.5);
                     quad(out, [tp(za, o0 * wa / TRAIL_HALF, 0.23), tp(za, o1 * wa / TRAIL_HALF, 0.23), tp(zb, o1 * wb / TRAIL_HALF, 0.23), tp(zb, o0 * wb / TRAIL_HALF, 0.23)], scale([0.52, 0.38, 0.27], tint));
@@ -811,6 +1060,48 @@ impl Game {
         }
     }
 
+    /// Soft contact shadows on the road under the traffic and the AI bike (cheap flat polygons, no shadow maps).
+    pub fn build_shadows(&self, out: &mut Vec<Vertex>) {
+        fn blob(out: &mut Vec<Vertex>, cx: f32, cy: f32, cz: f32, yaw: f32, hw: f32, hl: f32, col: [f32; 3]) {
+            const N: usize = 10;
+            let (s, c) = yaw.sin_cos();
+            let mut p = [[0.0f32; 3]; N];
+            for (k, q) in p.iter_mut().enumerate() {
+                let a = k as f32 * std::f32::consts::TAU / N as f32;
+                // slightly boxy ellipse
+                let (ca, sa) = (a.cos(), a.sin());
+                let lx = hw * ca.signum() * ca.abs().powf(0.7);
+                let lz = hl * sa.signum() * sa.abs().powf(0.7);
+                *q = [cx + lx * c + lz * s, cy, cz - lx * s + lz * c];
+            }
+            for k in 0..N {
+                let (a, b) = (p[k], p[(k + 1) % N]);
+                out.push(Vertex { pos: [cx, cy, cz], color: col, kind: 1.0 });
+                out.push(Vertex { pos: a, color: col, kind: 1.0 });
+                out.push(Vertex { pos: b, color: col, kind: 1.0 });
+            }
+        }
+        let (px, pz) = (self.pos.x, self.pos.z);
+        for c in &self.cars {
+            let (dx, dz) = (c.x - px, c.z - pz);
+            if dx * dx + dz * dz > 170.0 * 170.0 {
+                continue;
+            }
+            // the sun is high at the back-right: the shadow falls a little to the front-left
+            let (ox, oz) = (-0.30 * c.h, -0.25 * c.h);
+            blob(out, c.x + ox, c.y + 0.065, c.z + oz, c.yaw, c.hw + 0.55, c.hl + 0.60, [0.25, 0.26, 0.29]);
+            blob(out, c.x + ox * 0.5, c.y + 0.07, c.z + oz * 0.5, c.yaw, c.hw + 0.22, c.hl + 0.25, [0.16, 0.17, 0.19]);
+            blob(out, c.x, c.y + 0.075, c.z, c.yaw, c.hw - 0.05, c.hl - 0.15, [0.07, 0.07, 0.08]);
+        }
+        if let Some(b) = &self.ai {
+            let (dx, dz) = (b.x - px, b.z - pz);
+            if dx * dx + dz * dz < 170.0 * 170.0 {
+                blob(out, b.x - 0.35, b.y + 0.065, b.z - 0.3, b.yaw, 0.55, 1.35, [0.25, 0.26, 0.29]);
+                blob(out, b.x - 0.15, b.y + 0.07, b.z - 0.12, b.yaw, 0.30, 1.05, [0.13, 0.14, 0.16]);
+            }
+        }
+    }
+
     /// World-space mesh of the AI bike + rider (about 1300 vertices, rebuilt every frame).
     pub fn build_ai(&self, out: &mut Vec<Vertex>) {
         let Some(b) = &self.ai else { return };
@@ -994,6 +1285,8 @@ pub fn build_chunk(cx: i32, cz: i32, out: &mut Vec<Vertex>) {
     build_props(x0, z0, out);
     build_trail(x0, z0, out);
     build_rocks(x0, z0, out);
+    build_arch(x0, z0, out);
+    build_canyon_props(x0, z0, out);
     build_flowers(cx, cz, out);
     if TREES {
         build_trees(cx, cz, out);
@@ -1031,7 +1324,7 @@ fn build_terrain(x0: f32, z0: f32, out: &mut Vec<Vertex>) {
             verts.push(Vertex {
                 pos: [x, h(i, j), z],
                 color: [base[0] * shade, base[1] * shade, base[2] * shade],
-                kind: 1.0,
+                kind: 2.0,
             });
         }
     }
@@ -1043,6 +1336,13 @@ fn build_terrain(x0: f32, z0: f32, out: &mut Vec<Vertex>) {
             let d = verts[(j + 1) * stride + i + 1];
             out.extend_from_slice(&[a, b, d, a, d, c]);
         }
+    }
+}
+
+/// Quad with a surface kind for the shader (2 = ground detail, 3 = asphalt, 4 = rock).
+fn quad_k(out: &mut Vec<Vertex>, p: [[f32; 3]; 4], c: [f32; 3], kind: f32) {
+    for &i in &[0usize, 1, 2, 0, 2, 3] {
+        out.push(Vertex { pos: p[i], color: c, kind });
     }
 }
 
@@ -1075,11 +1375,27 @@ fn build_ribbon(x0: f32, z0: f32, out: &mut Vec<Vertex>) {
         let tint = 0.97 + 0.06 * h01(idx, 91);
 
         // asphalt
-        quad(
+        quad_k(
             out,
             [pt(a, -ROAD_HALF, 0.20), pt(a, ROAD_HALF, 0.20), pt(b, ROAD_HALF, 0.20), pt(b, -ROAD_HALF, 0.20)],
-            scale([0.56, 0.61, 0.66], tint),
+            scale([0.36, 0.37, 0.40], tint),
+            3.0,
         );
+        // worn, darker wheel paths in both lanes
+        for &sd in &[-2.9f32, 2.9] {
+            for &(o0, o1) in &[(sd - 1.05, sd - 0.35), (sd + 0.35, sd + 1.05)] {
+                quad_k(
+                    out,
+                    [pt(a, o0, 0.215), pt(a, o1, 0.215), pt(b, o1, 0.215), pt(b, o0, 0.215)],
+                    scale([0.30, 0.31, 0.34], tint),
+                    3.0,
+                );
+            }
+        }
+        // dashed centre line (3 m dash, 3 m gap)
+        if idx & 1 == 0 {
+            quad(out, [pt(a, -0.10, 0.24), pt(a, 0.10, 0.24), pt(b, 0.10, 0.24), pt(b, -0.10, 0.24)], [0.93, 0.93, 0.90]);
+        }
         // white edge lines
         for &sd in &[-1.0f32, 1.0] {
             let o0 = sd * (ROAD_HALF - 0.38);
@@ -1090,18 +1406,20 @@ fn build_ribbon(x0: f32, z0: f32, out: &mut Vec<Vertex>) {
         let sand = scale([0.93, 0.82, 0.58], tint);
         if a.wl > 0.05 || b.wl > 0.05 {
             let i0 = -(ROAD_HALF + 0.7);
-            quad(
+            quad_k(
                 out,
                 [pt(a, i0, 0.16), pt(a, i0 - a.wl, 0.16), pt(b, i0 - b.wl, 0.16), pt(b, i0, 0.16)],
                 sand,
+                2.0,
             );
         }
         if a.wr > 0.05 || b.wr > 0.05 {
             let i0 = ROAD_HALF + 0.7;
-            quad(
+            quad_k(
                 out,
                 [pt(a, i0, 0.16), pt(a, i0 + a.wr, 0.16), pt(b, i0 + b.wr, 0.16), pt(b, i0, 0.16)],
                 sand,
+                2.0,
             );
         }
         // black / white kerbs on the inside of bends
@@ -1873,8 +2191,8 @@ fn push_tree(out: &mut Vec<Vertex>, x: f32, gy: f32, z: f32, s: f32, h: u32) {
 
     if kind < 11 {
         // ---- broadleaf ----
-        let top = [0.42 + 0.16 * g, 0.74 + 0.10 * g, 0.20 + 0.07 * g];
-        let bot = [0.16, 0.40, 0.12];
+        let top = [0.30 + 0.14 * g, 0.56 + 0.10 * g, 0.15 + 0.06 * g];
+        let bot = [0.11, 0.30, 0.09];
         let hh = 9.5 * s;
         let lean = (ang.cos() * 0.7 * s, ang.sin() * 0.7 * s);
         let flare = base + Vec3::new(0.0, 1.5, 0.0);
@@ -1905,8 +2223,8 @@ fn push_tree(out: &mut Vec<Vertex>, x: f32, gy: f32, z: f32, s: f32, h: u32) {
         );
     } else if kind < 17 {
         // ---- umbrella pine (tall bare trunk, flat wide crown) ----
-        let top = [0.30 + 0.10 * g, 0.62 + 0.08 * g, 0.24 + 0.05 * g];
-        let bot = [0.12, 0.34, 0.14];
+        let top = [0.22 + 0.10 * g, 0.48 + 0.08 * g, 0.18 + 0.05 * g];
+        let bot = [0.09, 0.26, 0.10];
         let hh = 12.5 * s;
         let l1 = (ang.cos() * 0.9 * s, ang.sin() * 0.9 * s);
         let l2 = (ang.cos() * 1.9 * s, ang.sin() * 1.9 * s);
@@ -1924,8 +2242,8 @@ fn push_tree(out: &mut Vec<Vertex>, x: f32, gy: f32, z: f32, s: f32, h: u32) {
         push_canopy(out, tip + Vec3::new(-1.2 * s, 2.0 * s, 0.8 * s), Vec3::new(3.0 * s, 1.4 * s, 3.0 * s), top, bot, seed + 80, 10, 5, 0.14);
     } else {
         // ---- cypress (tall narrow flame) ----
-        let top = [0.18 + 0.06 * g, 0.52 + 0.06 * g, 0.24];
-        let bot = [0.07, 0.24, 0.11];
+        let top = [0.13 + 0.06 * g, 0.40 + 0.06 * g, 0.18];
+        let bot = [0.05, 0.18, 0.08];
         let tops: [(f32, f32); 4] = [(1.9, 3.0), (1.7, 2.9), (1.4, 2.7), (1.0, 2.4)];
         push_limb(out, base, base + Vec3::new(0.0, 3.2 * s, 0.0), 0.34 * s, 0.22 * s, bark_lo, bark_lo, 6);
         for (i, &(rx, ry)) in tops.iter().enumerate() {
@@ -2100,6 +2418,8 @@ pub struct Game {
     // rider body offset relative to the bike (right, up, forward) in metres
     pub rider: [f32; 3],
     spin: f32,
+    wheelie: f32,
+    shake: f32,
     pub cars: Vec<Car>,
     pub ai: Option<AiBike>,
     rng: u32,
@@ -2133,6 +2453,8 @@ impl Game {
             ax: 0.0,
             rider: [0.0; 3],
             spin: 0.0,
+            wheelie: 0.0,
+            shake: 0.0,
             cars,
             ai: None,
             rng,
@@ -2175,6 +2497,9 @@ impl Game {
         self.steer += (input.steer - self.steer) * (dt * 7.0).min(1.0);
 
         let mut vf = self.vel.dot(f);
+        let mut vlat = self.vel.dot(r); // sideways velocity: tyres pull it back, loose ground lets it drift
+        let mut a_eng = 0.0f32;
+        let mut slide_acc = 0.0f32;
         let vf_before = vf;
         let slope_f = gx * f.x + gz * f.z; // rise per metre along the heading
         let cos_s = 1.0 / (1.0 + slope_f * slope_f).sqrt();
@@ -2185,7 +2510,8 @@ impl Game {
             // rear tyre grip limits drive; braking also loads the front tyre (more stopping grip)
             let drive_lim = sp.mu * G * 1.15 * cos_s;
             self.spin += (if engine > drive_lim { 1.0 } else { 0.0 } - self.spin) * (dt * 6.0).min(1.0);
-            vf += engine.min(drive_lim) * dt;
+            a_eng = engine.min(drive_lim);
+            vf += a_eng * dt;
             if input.brake && vf > 0.0 {
                 vf = (vf - sp.mu * G * 1.5 * cos_s * dt).max(0.0);
             }
@@ -2211,6 +2537,9 @@ impl Game {
             let lat_max = sp.mu * G * 1.6;
             if lat.abs() > lat_max {
                 let k = lat_max / lat.abs();
+                // on loose ground the excess cornering force becomes a slide
+                let loose = ((1.0 - sp.mu) / 0.5).clamp(0.0, 1.0);
+                slide_acc = -lat.signum() * (lat.abs() - lat_max).min(8.0) * loose * 0.7;
                 yawrate *= k;
                 vf -= vf * (1.0 - k) * 0.25 * dt; // tyres scrub speed, but never slide sideways
             }
@@ -2218,8 +2547,13 @@ impl Game {
         self.yaw -= yawrate * dt;
 
         if self.grounded {
-            // no sideways sliding: velocity always follows the wheels
-            self.vel = f * vf;
+            // the tyres pull the bike back in line with the wheels; the less grip, the longer a slide lasts
+            let grip = sp.mu * sp.mu * 30.0;
+            vlat -= vlat * (grip * dt).min(1.0);
+            vlat += slide_acc * dt;
+            let lim = 2.0 + 0.45 * vf.abs();
+            vlat = vlat.clamp(-lim, lim);
+            self.vel = f * vf + r * vlat;
         } else {
             // in the air momentum is kept
             let vr = self.vel.dot(r);
@@ -2238,6 +2572,7 @@ impl Game {
         self.update_cars(dt);
         self.update_ai(dt);
         self.update_fox(dt);
+        let v_pre = self.vel;
         self.rail_collision();
         self.tree_collision();
         self.building_collision();
@@ -2246,6 +2581,20 @@ impl Game {
         self.bridge_collision();
         self.bull_collision();
         self.car_collision();
+        // a hard hit shakes the whole bike and costs extra speed
+        let dvx = self.vel.x - v_pre.x;
+        let dvz = self.vel.z - v_pre.z;
+        let dv_hit = (dvx * dvx + dvz * dvz).sqrt();
+        if dv_hit > 3.0 {
+            let j = ((dv_hit - 3.0) / 16.0).clamp(0.0, 1.0);
+            self.shake = self.shake.max(j);
+            self.susp_v -= j * 2.5;
+            self.rider[1] -= j * 0.05;
+            if dv_hit > 12.0 {
+                self.vel = self.vel * 0.88;
+            }
+        }
+        self.shake -= self.shake * (dt * 3.2).min(1.0);
 
         // ---------------- vertical: no jumping - the bike always stays glued to the ground ----------------
         let g1 = terrain_h(self.pos.x, self.pos.z);
@@ -2268,7 +2617,9 @@ impl Game {
             .clamp(-0.75, 0.75)
             * if self.grounded { 1.0 } else { 0.3 };
         self.lean += (lean_t - self.lean) * (dt * 6.0).min(1.0);
-        self.roll = self.lean * 0.42;
+        let buf = (vf_now / MAX_SPEED).clamp(0.0, 1.0);
+        let buffet = buf * buf * 0.0045 * ((self.time * 47.0).sin() + 0.6 * (self.time * 71.0).sin());
+        self.roll = self.lean * 0.42 + buffet + self.shake * 0.14 * (self.time * 31.0).sin();
 
         // ---------------- suspension: spring + damper driven by bumps ----------------
         let w_in = if self.grounded { bump(self.pos.x, self.pos.z, sp.rough) } else { 0.0 };
@@ -2304,7 +2655,14 @@ impl Game {
             self.body_pitch += (target.clamp(-0.9, 0.9) - self.body_pitch) * (dt * 1.6).min(1.0);
         }
         // squat when accelerating, dive when braking
-        self.pitch = self.body_pitch + wt * 0.06 + (self.susp_v * 0.01).clamp(-0.03, 0.03);
+        // launch wheelie: strong traction-limited acceleration at low speed lifts the nose
+        let wh_t = ((a_eng - 8.5) / 4.0).clamp(0.0, 1.0) * (1.0 - vf_now / 24.0).clamp(0.0, 1.0) * sp.mu.min(1.0) * 0.12;
+        self.wheelie += (wh_t - self.wheelie) * (dt * 3.0).min(1.0);
+        self.pitch = self.body_pitch
+            + wt * (0.06 + 0.04 * wt.abs())
+            + self.wheelie
+            + (self.susp_v * 0.01).clamp(-0.03, 0.03)
+            + self.shake * 0.07 * (self.time * 27.0 + 1.0).sin();
 
         // ---------------- rider body ----------------
         let tuck = (vf_now / MAX_SPEED).clamp(0.0, 1.0);
